@@ -10,7 +10,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { PluginConfigViewProps } from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { openKnownSession, SessionNavigationError } from '../navigation.ts'
+import { openKnownSession, SessionNavigationError, watchMasterSessionLink } from '../navigation.ts'
 import { App } from './app.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
 import { en, zh } from './locales.ts'
@@ -45,11 +45,29 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
   return <App t={t} openSession={openSession} deploymentForm={form} />
 }
 
+async function readMasterSessionId(signal: AbortSignal): Promise<SessionId | undefined> {
+  try {
+    const response = await fetch('/orchestrator/api/state', { headers: { 'x-orchestrator-request': '1' }, signal })
+    if (!response.ok) return undefined
+    const state = await response.json() as { masterId?: unknown }
+    return typeof state.masterId === 'string' && state.masterId ? state.masterId as SessionId : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
 /** Registers the panel, sidebar icon, and Plugin Manager config view; `configForms` is optional (without it, machine settings are read-only). */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
+  // The main panel can be unmounted while DSH restores a saved executor Session.
+  ctx.effect(() => watchMasterSessionLink({
+    browser: window,
+    sessions: ctx.sessions,
+    readMasterId: readMasterSessionId,
+    openSession: id => ctx.uiWorkspace.openSession(id),
+  }), 'dsh-superagent: main Session deep link')
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))

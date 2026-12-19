@@ -2,9 +2,28 @@
 import { expect, it, vi } from 'vitest'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { openKnownSession } from '../src/navigation.ts'
+import { openKnownSession, watchMasterSessionLink, type MasterSessionLinkBrowser } from '../src/navigation.ts'
 import { initialLocation, parseRoute, remember, setupPage } from '../src/client/route.ts'
 const id = 'orchestrator-test' as SessionId
+function browser(hash = '') {
+  const location = { hash, pathname: '/panel', search: '?token=redacted' }
+  const listeners = new Set<() => void>()
+  const history = {
+    state: null,
+    replaceState: vi.fn((_state: unknown, _title: string, url?: string | URL | null) => {
+      const target = new URL(String(url), 'http://127.0.0.1')
+      location.hash = target.hash; location.pathname = target.pathname; location.search = target.search
+    }),
+  }
+  return {
+    location, history,
+    addEventListener: (_type: 'hashchange', listener: () => void) => { listeners.add(listener) },
+    removeEventListener: (_type: 'hashchange', listener: () => void) => { listeners.delete(listener) },
+    changeHash: (value: string) => { location.hash = value; for (const listener of listeners) listener() },
+    asWindow: () => ({ location, history, addEventListener: (_type: 'hashchange', listener: () => void) => { listeners.add(listener) },
+      removeEventListener: (_type: 'hashchange', listener: () => void) => { listeners.delete(listener) } } as unknown as MasterSessionLinkBrowser),
+  }
+}
 function fixture(ready = false) {
   const pending = Promise.withResolvers<void>()
   const state = { phase: ready ? 'ready' : 'pending', byId: ready ? { [id]: {} } : {} as Record<string, object> }
@@ -25,6 +44,67 @@ it('opens known Sessions without another network refresh', async () => {
   const { sessions, refresh } = fixture(true); const open = vi.fn()
   await expect(openKnownSession(sessions, id, open, new AbortController().signal)).resolves.toBe(true)
   expect(open).toHaveBeenCalledExactlyOnceWith(id); expect(refresh).not.toHaveBeenCalled()
+})
+it('opens an initial main-Session deep link without mounting the main panel', async () => {
+  const { sessions } = fixture(true); const open = vi.fn(); const page = browser('#open=master')
+  const stop = watchMasterSessionLink({ browser: page.asWindow(), sessions, readMasterId: async () => id, openSession: open })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(open).toHaveBeenCalledExactlyOnceWith(id)
+  expect(page.location.hash).toBe('')
+  expect(page.history.replaceState).toHaveBeenCalledExactlyOnceWith(null, '', '/panel?token=redacted')
+  stop()
+})
+it('waits for the main Session id when the deep link changes after plugin startup', async () => {
+  const { sessions } = fixture(true); const open = vi.fn(); const page = browser()
+  let masterId: SessionId | undefined
+  const readMasterId = vi.fn(async () => masterId)
+  const stop = watchMasterSessionLink({ browser: page.asWindow(), sessions, readMasterId, openSession: open, retryMs: 1 })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(readMasterId).not.toHaveBeenCalled()
+  page.changeHash('#open=master')
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(open).not.toHaveBeenCalled()
+  masterId = id
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(open).toHaveBeenCalledExactlyOnceWith(id)
+  expect(page.location.hash).toBe('')
+  stop()
+})
+it('does not navigate to a stale master link after the fragment changes', async () => {
+  const { sessions } = fixture(true); const open = vi.fn(); const page = browser('#open=master')
+  const pending = Promise.withResolvers<SessionId | undefined>()
+  const stop = watchMasterSessionLink({ browser: page.asWindow(), sessions, readMasterId: () => pending.promise,
+    openSession: open, fetchTimeoutMs: 1000 })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  page.changeHash('#/executor')
+  pending.resolve(id)
+  await new Promise(resolve => setTimeout(resolve, 10))
+  expect(open).not.toHaveBeenCalled()
+  expect(page.location.hash).toBe('#/executor')
+  stop()
+})
+it('bounds a session-catalog wait and prevents a late executor-to-main switch', async () => {
+  const { sessions, pending } = fixture(); const open = vi.fn(); const page = browser('#open=master')
+  const stop = watchMasterSessionLink({ browser: page.asWindow(), sessions, readMasterId: async () => id,
+    openSession: open, retryMs: 1, sessionTimeoutMs: 5, maxWaitMs: 50 })
+  await new Promise(resolve => setTimeout(resolve, 20))
+  expect(open).not.toHaveBeenCalled()
+  expect(page.location.hash).toBe('')
+  pending.resolve()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  expect(open).not.toHaveBeenCalled()
+  stop()
+})
+it('bounds a stalled state lookup before clearing the link', async () => {
+  const { sessions } = fixture(true); const open = vi.fn(); const page = browser('#open=master')
+  const readMasterId = vi.fn(() => new Promise<SessionId | undefined>(() => {}))
+  const stop = watchMasterSessionLink({ browser: page.asWindow(), sessions, readMasterId, openSession: open,
+    retryMs: 1, fetchTimeoutMs: 5, maxWaitMs: 20 })
+  await new Promise(resolve => setTimeout(resolve, 30))
+  expect(readMasterId).toHaveBeenCalled()
+  expect(open).not.toHaveBeenCalled()
+  expect(page.location.hash).toBe('')
+  stop()
 })
 it('reports unavailable targets without calling the throwing Session selector', async () => {
   const { sessions, pending, state } = fixture(); const open = vi.fn()
